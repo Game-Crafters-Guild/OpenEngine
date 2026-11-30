@@ -1,11 +1,10 @@
-# GameEngine overlay of vcpkg's joltphysics port. It differs from the upstream port in four ways:
+# GameEngine overlay of vcpkg's joltphysics port. It differs from the upstream port in three ways:
 # 1. -DDOUBLE_PRECISION=ON in both variants. Body positions are doubles (RVec3 = DVec3), and the
 #    exported JoltConfig.cmake defines JPH_DOUBLE_PRECISION for every consumer.
 # 2. WINDOWS_USE_MSBUILD. Jolt.cmake selects /arch and exports the JPH_USE_* defines only for a
 #    Visual Studio generator. The library and the engine (/arch:AVX2) must agree on JPH_USE_AVX,
 #    because it selects how a DVec3 argument passes (by value or by reference).
-# 3. "port-version": 1 in vcpkg.json, for the double-precision build of items 1 and 2.
-# 4. -DFLOATING_POINT_EXCEPTIONS_ENABLED=OFF in the Release build only.
+# 3. -DFLOATING_POINT_EXCEPTIONS_ENABLED=OFF in the Release build only.
 # Jolt's upstream defaults this ON for MSVC Debug+Release, which installs SSE FP exception
 # traps inside Jolt's .cpp scope guards (baked into the compiled .lib). That costs per-frame
 # time in physics-active scenes even in optimized builds. Only meaningful on MSVC; no-op on
@@ -23,7 +22,7 @@ vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO jrouwe/JoltPhysics
     REF "v${VERSION}"
-    SHA512 bc6f2436bef91a6ffd09eee98186be645f6e9a9b3f65a7a645abf00432ac40ada03320c1fe946661817a94eda372cf8d88e4889991cdd25f1c16ecf9a4486677
+    SHA512 bacc3bba8b91f63c5e18c2fb1eb9e56b3d301214cf465c30ceca8995aeb016a24e8fcfc9d3f52f6458e03727707b14438b40127acb348b22b3ebd780623ec5f2
     HEAD_REF master
 )
 
