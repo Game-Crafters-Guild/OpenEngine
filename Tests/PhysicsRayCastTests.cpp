@@ -2,6 +2,7 @@
 #include "Physics/PhysicsWorld.h"
 
 #include <memory>
+#include <numbers>
 #include <stdexcept>
 #include <vector>
 
@@ -10,7 +11,6 @@ using namespace GameEngine::Physics;
 
 namespace
 {
-// Every test casts one ray from the origin along +Z; bodies sit on that line.
 class PhysicsRayCastTests : public ::testing::Test
 {
 protected:
@@ -59,6 +59,28 @@ protected:
         return query;
     }
 };
+
+TEST_F(PhysicsRayCastTests, RayHitsTheNearFaceOfARotatedBox)
+{
+    BoxShapeDef box;
+    box.halfExtents = {3.0f, 0.5f, 0.25f};
+    BodySettings settings;
+    settings.shape = world->CreateShape(box);
+    settings.position = {0, 0, 10};
+    settings.rotation = Quaternion::FromAxisAngle({0, 1, 0}, -std::numbers::pi_v<float> / 4);
+    settings.motionType = MotionType::Static;
+    settings.layer = Layers::Static;
+    const auto body = world->CreateBody(settings);
+    ASSERT_TRUE(body.IsValid());
+
+    RayCastQuery query = Forward();
+    query.origin = {1, 0, 0};
+    RayCastResult hit;
+    ASSERT_TRUE(world->RayCast(query, hit));
+    EXPECT_EQ(hit.body, body);
+    // At x = 1 the box's long axis crosses z = 11. The near face is 0.25 / cos(45 degrees) closer.
+    EXPECT_NEAR(hit.distance, 11.0f - 0.25f * std::numbers::sqrt2_v<float>, 1e-3f);
+}
 
 TEST_F(PhysicsRayCastTests, LayerMaskPassesThroughExcludedBodies)
 {
