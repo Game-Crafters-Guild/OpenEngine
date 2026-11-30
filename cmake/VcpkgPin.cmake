@@ -91,41 +91,55 @@ function(ge_check_vcpkg_clone_pin cloneDir)
         "  machine, including this one, still has to be moved by the line above.")
 endfunction()
 
-# Checks GE_VCPKG_COMMIT out in a checkout this configure has just created.
-# Fatal on failure: a fresh checkout on the wrong commit has nothing worth
-# keeping, and every port behind it would compile from source.
-function(ge_vcpkg_checkout_pin cloneDir)
-    z_ge_vcpkg_checkout_commit(rc err "${cloneDir}")
-    if(NOT rc EQUAL 0)
-        # A checkout that does not contain the pin — a filtered or shallow
-        # clone, or a pin that is not an ancestor of the default branch — can
-        # still ask the remote for that one commit by name.
-        execute_process(COMMAND git -C "${cloneDir}" fetch --quiet origin "${GE_VCPKG_COMMIT}"
-            RESULT_VARIABLE fetchRc ERROR_QUIET)
-        if(fetchRc EQUAL 0)
-            z_ge_vcpkg_checkout_commit(rc err "${cloneDir}")
+# Fetch the exact object ID without downloading the default branch or its
+# history. Publish the checkout only after Git has populated it, so a failed
+# fetch leaves the next configure free to retry.
+function(ge_vcpkg_clone_pin cloneDir repository)
+    message(STATUS "Fetching vcpkg at the pinned commit ${GE_VCPKG_COMMIT} (depth 1)...")
+    string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef nonce)
+    set(stagingDir "${cloneDir}.fetch-${nonce}")
+
+    execute_process(COMMAND git init --quiet "${stagingDir}"
+        RESULT_VARIABLE rc ERROR_VARIABLE err)
+    if(rc STREQUAL "0")
+        execute_process(COMMAND git -C "${stagingDir}" remote add origin "${repository}"
+            RESULT_VARIABLE rc ERROR_VARIABLE err)
+    endif()
+    if(rc STREQUAL "0")
+        execute_process(COMMAND git -C "${stagingDir}" fetch --depth=1 --no-tags origin "${GE_VCPKG_COMMIT}"
+            RESULT_VARIABLE rc)
+        if(NOT rc STREQUAL "0")
+            set(err "git fetch exited with ${rc}; see its output above.")
         endif()
     endif()
-    if(NOT rc EQUAL 0)
+    if(rc STREQUAL "0")
+        execute_process(COMMAND git -C "${stagingDir}" checkout --quiet --detach "${GE_VCPKG_COMMIT}"
+            RESULT_VARIABLE rc ERROR_VARIABLE err)
+    endif()
+    if(rc STREQUAL "0")
+        if(EXISTS "${cloneDir}")
+            set(rc 1)
+            set(err "The destination already exists.")
+        else()
+            file(RENAME "${stagingDir}" "${cloneDir}" RESULT rc)
+            set(err "${rc}")
+        endif()
+    endif()
+    if(NOT rc STREQUAL "0")
+        file(REMOVE_RECURSE "${stagingDir}")
         message(FATAL_ERROR
-            "vcpkg was cloned into ${cloneDir} but could not be checked out at the pinned "
-            "commit ${GE_VCPKG_COMMIT} (cmake/VcpkgPin.cmake).\n"
-            "  Git error:\n"
-            "    ${err}\n"
-            "  Every port's ABI hash covers the checkout, so continuing on another commit "
-            "would compile every port from source instead of restoring it from the binary "
-            "cache.\n"
-            "  Run this by hand to see the full output, then re-run cmake:\n"
-            "    git -C ${cloneDir} fetch origin ${GE_VCPKG_COMMIT} && git -C ${cloneDir} checkout --detach ${GE_VCPKG_COMMIT}")
+            "Could not provision vcpkg into ${cloneDir} at the pinned commit "
+            "${GE_VCPKG_COMMIT} (cmake/VcpkgPin.cmake).\n"
+            "  ${err}\n"
+            "  Ensure git is on PATH and ${repository} is reachable, then retry.\n"
+            "  To provision manually, run:\n"
+            "    git init \"${cloneDir}\"\n"
+            "    git -C \"${cloneDir}\" remote add origin \"${repository}\"\n"
+            "    git -C \"${cloneDir}\" fetch --depth=1 --no-tags origin ${GE_VCPKG_COMMIT}\n"
+            "    git -C \"${cloneDir}\" checkout --detach ${GE_VCPKG_COMMIT}\n"
+            "  Or point VCPKG_ROOT at an existing checkout and use a non-local preset.")
     endif()
     message(STATUS "vcpkg checked out at the pinned commit ${GE_VCPKG_COMMIT}")
-endfunction()
-
-function(z_ge_vcpkg_checkout_commit rcVar errVar cloneDir)
-    execute_process(COMMAND git -C "${cloneDir}" checkout --quiet --detach "${GE_VCPKG_COMMIT}"
-        RESULT_VARIABLE rc ERROR_VARIABLE err)
-    set(${rcVar} "${rc}" PARENT_SCOPE)
-    set(${errVar} "${err}" PARENT_SCOPE)
 endfunction()
 
 # Points vcpkg's downloads root at a per-user directory every tree on the

@@ -11,8 +11,8 @@
 # and is a report rather than a refusal; a tree that has not provisioned vcpkg
 # yet says nothing; a vcpkg directory that is not a git checkout says its commit
 # cannot be compared instead of passing silently; and the provisioning path puts
-# a fresh checkout on the pin, or fails loudly naming the manual command when
-# the pin cannot be reached.
+# a fresh shallow checkout on the pin, or fails without leaving a checkout
+# when the pin cannot be reached.
 if(NOT DEFINED SCRIPT OR NOT DEFINED WORK)
     message(FATAL_ERROR "VcpkgPinTest.cmake: SCRIPT and WORK are required")
 endif()
@@ -44,10 +44,12 @@ function(make_checkout dir firstVar secondVar)
     file(MAKE_DIRECTORY "${dir}")
     execute_process(COMMAND ${GIT_EXECUTABLE} init --quiet "${dir}" COMMAND_ERROR_IS_FATAL ANY)
     foreach(subject IN ITEMS first second)
+        file(WRITE "${dir}/revision" "${subject}")
+        execute_process(COMMAND ${GIT_EXECUTABLE} -C "${dir}" add revision COMMAND_ERROR_IS_FATAL ANY)
         execute_process(
             COMMAND ${GIT_EXECUTABLE} -C "${dir}"
                     -c user.name=test -c user.email=test@example.invalid
-                    commit --quiet --allow-empty -m "${subject}"
+                    commit --quiet -m "${subject}"
             COMMAND_ERROR_IS_FATAL ANY)
         execute_process(COMMAND ${GIT_EXECUTABLE} -C "${dir}" rev-parse HEAD
             OUTPUT_VARIABLE sha OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
@@ -145,31 +147,45 @@ expect_states("a checkout on another commit" "${text}"
     "checkout --detach ${firstSha}"
     "GE_VCPKG_COMMIT in cmake/VcpkgPin.cmake")
 
-# --- provisioning puts a fresh checkout on the pin ---------------------------
+# --- provisioning fetches only the pin, even when it is not the remote tip --
 
-run_pin(rc text "${firstSha}" "ge_vcpkg_checkout_pin(\"${WORK}/clone\")")
+# Give the pinned commit a parent, so fetching its full history would fail the
+# depth check. Use file:// to exercise Git's shallow fetch transport offline.
+execute_process(COMMAND ${GIT_EXECUTABLE} -C "${WORK}/clone"
+    -c user.name=test -c user.email=test@example.invalid
+    commit --quiet --allow-empty -m tip COMMAND_ERROR_IS_FATAL ANY)
+
+set(remote "file://${WORK}/clone")
+if(CMAKE_HOST_WIN32)
+    set(remote "file:///${WORK}/clone")
+endif()
+set(fresh "${WORK}/fresh checkout")
+run_pin(rc text "${secondSha}" "ge_vcpkg_clone_pin(\"${fresh}\" \"${remote}\")")
 if(NOT rc EQUAL 0)
     message(FATAL_ERROR "provisioning onto the pin: the checkout failed (exit ${rc}): ${text}")
 endif()
-expect_states("provisioning onto the pin" "${text}" "vcpkg checked out at the pinned commit ${firstSha}")
-execute_process(COMMAND ${GIT_EXECUTABLE} -C "${WORK}/clone" rev-parse HEAD
+execute_process(COMMAND ${GIT_EXECUTABLE} -C "${fresh}" rev-parse HEAD
     OUTPUT_VARIABLE head OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-if(NOT head STREQUAL "${firstSha}")
+execute_process(COMMAND ${GIT_EXECUTABLE} -C "${fresh}" rev-parse --is-shallow-repository
+    OUTPUT_VARIABLE shallow OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND ${GIT_EXECUTABLE} -C "${fresh}" rev-list --all --count
+    OUTPUT_VARIABLE count OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+file(READ "${fresh}/revision" revision)
+if(NOT head STREQUAL secondSha OR NOT shallow STREQUAL "true"
+   OR NOT count STREQUAL "1" OR NOT revision STREQUAL "second")
     message(FATAL_ERROR
-        "provisioning onto the pin: the checkout is at ${head}, not the pin ${firstSha}")
+        "expected only the pinned revision ${secondSha}, got ${head} (shallow=${shallow}, commits=${count}, revision=${revision})")
 endif()
 
 # --- provisioning when the pin cannot be reached -----------------------------
-# The scratch checkout has no remote, so the fetch fallback cannot rescue it.
 
-run_pin(rc text "ffffffffffffffffffffffffffffffffffffffff"
-        "ge_vcpkg_checkout_pin(\"${WORK}/clone\")")
-if(rc EQUAL 0)
+set(missingSha "ffffffffffffffffffffffffffffffffffffffff")
+set(retry "${WORK}/retry")
+run_pin(rc text "${missingSha}" "ge_vcpkg_clone_pin(\"${retry}\" \"${remote}\")")
+if(rc EQUAL 0 OR EXISTS "${retry}")
     message(FATAL_ERROR
-        "provisioning at an unreachable pin: the configure continued on the wrong commit: ${text}")
+        "provisioning at an unreachable pin: expected failure without a partial checkout: ${text}")
 endif()
-expect_states("provisioning at an unreachable pin" "${text}"
-    "could not be checked out at the pinned commit"
-    "checkout --detach ffffffffffffffffffffffffffffffffffffffff")
+expect_states("provisioning at an unreachable pin" "${text}" "${missingSha}" "fetch --depth=1 --no-tags")
 
 file(REMOVE_RECURSE "${WORK}")

@@ -336,31 +336,7 @@ function(setup_vcpkg)
 
     # Clone vcpkg if it doesn't exist
     if(NOT EXISTS "${VCPKG_DIR}")
-        message(STATUS "Cloning vcpkg from Microsoft repository...")
-        execute_process(
-            COMMAND git clone https://github.com/Microsoft/vcpkg.git "${VCPKG_DIR}"
-            RESULT_VARIABLE GIT_RESULT
-            OUTPUT_VARIABLE GIT_OUTPUT
-            ERROR_VARIABLE GIT_ERROR
-        )
-
-        if(NOT GIT_RESULT EQUAL 0)
-            message(FATAL_ERROR
-                "Failed to auto-clone vcpkg into ${VCPKG_DIR}.\n"
-                "  Git error:\n"
-                "    ${GIT_ERROR}\n"
-                "\n"
-                "  To unblock the build, you can:\n"
-                "    - Reuse an existing vcpkg by pointing VCPKG_ROOT at it and switching to\n"
-                "      a non-local preset (e.g. vs2022-x64-unity or vs2026-x64-unity).\n"
-                "    - Manually clone vcpkg yourself at the pinned commit, then re-run cmake:\n"
-                "        git clone https://github.com/Microsoft/vcpkg.git ${VCPKG_DIR}\n"
-                "        git -C ${VCPKG_DIR} checkout --detach ${GE_VCPKG_COMMIT}\n"
-                "    - Ensure 'git' is installed and on PATH if it is not already.")
-        endif()
-
-        message(STATUS "✓ vcpkg cloned successfully")
-        ge_vcpkg_checkout_pin("${VCPKG_DIR}")
+        ge_vcpkg_clone_pin("${VCPKG_DIR}" "https://github.com/Microsoft/vcpkg.git")
     else()
         message(STATUS "✓ vcpkg directory already exists")
     endif()
